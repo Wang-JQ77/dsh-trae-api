@@ -1,6 +1,6 @@
 {
   "name": "dsh-trae-api",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "DSH plugin: expose Trae Work CN credits as a local OpenAI/Anthropic compatible API for Claude Code, Cursor, Cline and other agents",
   "type": "module",
   "main": "lib/index.js",

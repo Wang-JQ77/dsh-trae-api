@@ -43,6 +43,7 @@
 - 支持 OpenAI Responses API (`/v1/responses`)
 - Token 过期自动刷新，自动保存到 `.env`
 - 支持流式输出 (SSE)
+- 支持工具调用：Anthropic `tool_use` 与 OpenAI `tool_calls`（流式/非流式）
 - 完整支持 Claude Code 工具调用
 - 3 级 API 端点回退机制
 - 上下文窗口自动截断，避免超出 Token 限制
@@ -133,6 +134,7 @@ response = client.chat.completions.create(
 - 请勿将 `.env` 文件提交到版本控制（已在 `.gitignore` 中忽略）
 - 灵犀、WorkBuddy、TeleAgent 需要对应客户端保持运行并已登录；客户端退出后对应模型会返回 503
 - 部分 Trae 模型（如 glm-5.4、qwen4-max）需要更高套餐，调用时上游会返回 `code 1005: {"plan":5}`
+- 工具调用依赖模型按 `<tool_call>...</tool_call>` 格式输出；网关会把该格式转换为 OpenAI `tool_calls` 或 Anthropic `tool_use`，模型偶尔格式不规范时会尽量兼容，但不保证所有模型都稳定遵循
 
 ## 免责声明
 

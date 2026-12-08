@@ -259,10 +259,31 @@ function convertOpenAIMessages(messages, tools) {
 
   for (const m of messages) {
     if (m.role === 'system') continue;
-    let content = '';
-    if (typeof m.content === 'string') content = m.content;
-    else if (Array.isArray(m.content)) content = m.content.map(c => c.text || c.content || '').join('\n');
-    const cleaned = cleanContent(content);
+
+    let raw = '';
+    if (typeof m.content === 'string') raw = m.content;
+    else if (Array.isArray(m.content)) raw = m.content.map(c => c.text || c.content || '').join('\n');
+
+    // 工具结果与助手工具调用折成纯文本，让不支持原生 tools 的上游也能续答。
+    if (m.role === 'tool') {
+      const cleaned = cleanContent(raw);
+      if (cleaned) result.push({ role: 'user', content: `[Tool Result]\n${cleaned}` });
+      continue;
+    }
+
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const calls = m.tool_calls.map(tc => {
+        const fn = tc.function || tc;
+        const name = fn.name || 'unknown';
+        const args = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments || {});
+        return `[Called tool: ${name}]\n${args}`;
+      });
+      const combined = [cleanContent(raw), ...calls].filter(Boolean).join('\n\n');
+      if (combined) result.push({ role: 'assistant', content: combined });
+      continue;
+    }
+
+    const cleaned = cleanContent(raw);
     if (cleaned) result.push({ role: m.role, content: cleaned });
   }
 
@@ -640,11 +661,13 @@ function startServer(options = {}) {
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
-        const sseStream = await handleOpenAIResponse(fetchResp, usedModel, true);
+        const parseToolCalls = Array.isArray(tools) && tools.length > 0;
+        const sseStream = await handleOpenAIResponse(fetchResp, usedModel, true, { parseToolCalls });
         for await (const chunk of sseStream) { res.write(chunk); }
         res.end();
       } else {
-        const result = await handleOpenAIResponse(fetchResp, usedModel, false);
+        const parseToolCalls = Array.isArray(tools) && tools.length > 0;
+        const result = await handleOpenAIResponse(fetchResp, usedModel, false, { parseToolCalls });
         res.json(result);
       }
     } catch (err) {
