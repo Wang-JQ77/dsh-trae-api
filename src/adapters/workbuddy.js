@@ -383,6 +383,17 @@ function createWorkBuddyAdapter(options = {}) {
     let conn;
     try {
       conn = await WbipcConnection.connect(discovery);
+    } catch (err) {
+      // 客户端退出后 endpoint.json 仍在，但命名管道已经不存在。
+      if (err.code === 'ENOENT' || /ENOENT/.test(err.message || '')) {
+        const e = new Error('WorkBuddy 桌面端未运行或已退出，请启动并登录 WorkBuddy 后重试');
+        e.status = 503;
+        throw e;
+      }
+      err.status = err.status || 502;
+      throw err;
+    }
+    try {
       const resp = await conn.httpFetch({
         method: 'POST',
         path: CHAT_PATH,

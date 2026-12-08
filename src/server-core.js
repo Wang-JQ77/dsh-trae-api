@@ -416,7 +416,23 @@ async function writeResponsesStream(chatStream, model, res) {
     const m = line.match(/^data: (.+)$/);
     if (!m) continue;
     const payload = safeJSON(m[1]);
-    if (!payload || !payload.choices || !payload.choices[0]) continue;
+    if (!payload) continue;
+
+    // 上游错误必须显式下发 response.failed，否则客户端只会看到“已完成、无内容”。
+    if (payload.error) {
+      const err = payload.error;
+      const message = typeof err === 'string' ? err : (err.message || JSON.stringify(err));
+      send('response.failed', {
+        type: 'response.failed',
+        response: {
+          ...baseResponse('failed'),
+          error: { code: (err && err.type) || 'api_error', message },
+        },
+      });
+      return;
+    }
+
+    if (!payload.choices || !payload.choices[0]) continue;
 
     const delta = payload.choices[0].delta || {};
     if (delta.content) {
