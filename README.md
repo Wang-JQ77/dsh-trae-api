@@ -1,6 +1,6 @@
 # dsh-trae-api (Trae Local API)
 
-将 Trae Work CN 的**积分/额度**转化为本地 OpenAI/Anthropic 兼容 API 服务，让 Claude Code、Cursor、Cline、Windsurf 等第三方 AI 编程工具直接调用 Trae 底层模型（GLM、DeepSeek、Qwen、Kimi、MiniMax 等）。
+将本机已登录的 AI 产品（Trae CN / SOLO、WPS 灵犀、WorkBuddy、TeleAgent）的**积分/额度与可用模型**，统一转化为本地 OpenAI/Anthropic 兼容 API 服务，让 Claude Code、Cursor、Cline、Windsurf 等第三方 AI 编程工具直接调用各上游的底层模型（GLM、DeepSeek、Qwen、Kimi、MiniMax、Doubao 等）。
 
 本项目是一个 **DeepSeek Harness (DSH) 插件**，安装后随 `dsh` 启动自动运行代理服务；也可以独立运行。
 
@@ -21,9 +21,24 @@
 | `sg` | Trae 国际版 | `a0ai-api-sg.byteintlapi.com` |
 | `solo-sg` | TRAE SOLO 国际版 | `a0ai-api-sg.byteintlapi.com` |
 
+## 支持的模型来源
+
+模型 ID 用 `provider/model` 命名空间区分，例如 `trae/Doubao-Seed-2.1-Pro`、`lingxi/GLM-5.4`。不带前缀时走默认 adapter。
+
+| Provider | 前缀 | 凭据来源 | 模型目录 |
+|----------|------|----------|----------|
+| Trae CN / SOLO | `trae` | `storage.json` 自动解密 | 实时 `batch_get_detail_param`（当前 37 个，含新模型） |
+| WPS 灵犀 | `lingxi` | 本机 `wps_sid` cookie | app-server `model/list`（16 个） |
+| WorkBuddy | `workbuddy` | WBIPC 命名管道（桌面端登录态） | 产品配置快照（47 个） |
+| TeleAgent | `teleagent` | 本地 `token.json` | `model-catalog.json`（6 个） |
+
+> 各上游客户端需保持运行并已登录；`/v1/models` 会聚合所有已就绪上游的实时模型列表。
+
 ## 功能
 
 - 自动解密四版本认证数据，无需手动配置 Token
+- 多上游聚合：Trae、灵犀、WorkBuddy、TeleAgent 共用一套端点，按 `provider/model` 路由
+- 模型目录全部实时读取，不使用硬编码表
 - 提供 OpenAI (`/v1/chat/completions`) 和 Anthropic (`/v1/messages`) 兼容接口
 - 支持 OpenAI Responses API (`/v1/responses`)
 - Token 过期自动刷新，自动保存到 `.env`
@@ -91,7 +106,8 @@ response = client.chat.completions.create(
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/v1/status` | 服务状态 |
-| GET | `/v1/models` | 模型列表 |
+| GET | `/v1/models` | 聚合所有已就绪上游的模型（ID 带 `provider/` 前缀） |
+| GET | `/v1/credits` | 各上游积分/额度汇总 |
 | POST | `/v1/chat/completions` | OpenAI 格式对话 |
 | POST | `/v1/messages` | Anthropic 格式对话 |
 | POST | `/v1/messages/count_tokens` | 估算 Token 数 |
@@ -111,10 +127,12 @@ response = client.chat.completions.create(
 
 ## 注意事项
 
-- 本工具仅在你**已经拥有 Trae 积分**的情况下有效，本质上是将 Trae 的 API 额度通过本地代理暴露为标准接口
+- 本工具仅在你**已经拥有对应上游积分/额度**的情况下有效，本质上是将其 API 额度通过本地代理暴露为标准接口
 - 默认仅监听 `127.0.0.1`，局域网与公网无法访问
 - 默认启用 API Key 鉴权（默认值 `trae-local-api`，建议修改）
 - 请勿将 `.env` 文件提交到版本控制（已在 `.gitignore` 中忽略）
+- 灵犀、WorkBuddy、TeleAgent 需要对应客户端保持运行并已登录；客户端退出后对应模型会返回 503
+- 部分 Trae 模型（如 glm-5.4、qwen4-max）需要更高套餐，调用时上游会返回 `code 1005: {"plan":5}`
 
 ## 免责声明
 

@@ -152,12 +152,28 @@ async function collectNonStreaming(fetchResponse, model, inputTokens) {
     const lines = text.split('\n');
     let fullContent = '';
     let finishReason = 'end_turn';
+    let currentEvent = null;
 
     for (const line of lines) {
         const trimmed = line.trim();
+        if (trimmed.startsWith('event:')) {
+            currentEvent = trimmed.substring(6).trim();
+            continue;
+        }
         if (trimmed.startsWith('event:output')) continue;
         if (trimmed.startsWith('data:')) {
             const data = trimmed.substring(5).trim();
+            // Surface upstream failures instead of returning an empty message.
+            if (currentEvent === 'error') {
+                let msg = data;
+                try {
+                    const parsedErr = JSON.parse(data);
+                    msg = parsedErr.message || parsedErr.error || data;
+                } catch {}
+                const err = new Error(`upstream error: ${msg}`);
+                err.status = 502;
+                throw err;
+            }
             try {
                 const parsed = JSON.parse(data);
                 if (parsed.response) fullContent += parsed.response;
@@ -166,6 +182,13 @@ async function collectNonStreaming(fetchResponse, model, inputTokens) {
                 }
             } catch {}
         }
+    }
+
+    // No text and no tool calls means the upstream never produced content.
+    if (!fullContent.trim() && currentEvent !== 'done') {
+        const err = new Error('upstream returned no content');
+        err.status = 502;
+        throw err;
     }
 
     const blocks = parseToolCalls(fullContent);

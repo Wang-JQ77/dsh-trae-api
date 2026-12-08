@@ -1,7 +1,11 @@
 /**
- * server-core.js - Reusable Express server core
+ * server-core.js - Multi-provider API gateway
  *
- * Exposes startServer(options) so the same server can be launched either
+ * One OpenAI/Anthropic-compatible surface in front of several upstream
+ * providers. Each upstream is an adapter (see src/adapters/); model ids are
+ * namespaced by adapter id, e.g. "trae/seed_m8".
+ *
+ * Exposes startServer(options) so the same gateway can be launched either
  * standalone (src/server.js) or as a DSH plugin (lib/index.js).
  */
 
@@ -12,17 +16,15 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const pkg = require('../package.json');
-const auth = require('./auth');
-const traeClient = require('./trae-client');
 const { handleOpenAIResponse } = require('./openai-format');
 const { handleAnthropicResponse, estimateTokens } = require('./anthropic-format');
-
-const DEFAULT_BASE_URLS = {
-  cn: 'https://trae-api-cn.mchost.guru',
-  solo: 'https://trae-api-cn.mchost.guru',
-  sg: 'https://a0ai-api-sg.byteintlapi.com',
-  'solo-sg': 'https://a0ai-api-sg.byteintlapi.com',
-};
+const { AdapterRegistry } = require('./adapters/registry');
+const { createTraeAdapter, DEFAULT_BASE_URLS } = require('./adapters/trae');
+const { createLingxiAdapter } = require('./adapters/lingxi');
+const { createTeleAgentAdapter } = require('./adapters/teleagent');
+const { createWorkBuddyAdapter } = require('./adapters/workbuddy');
+const { createPendingAdapter } = require('./adapters/base');
+const auth = require('./auth');
 
 function buildAnthropicError(type, message) {
   return { type: 'error', error: { type, message } };
@@ -33,6 +35,8 @@ function mapUpstreamStatus(status) {
   if (status === 404) return { status: 404, type: 'not_found_error' };
   if (status === 400) return { status: 400, type: 'invalid_request_error' };
   if (status === 429) return { status: 429, type: 'rate_limit_error' };
+  if (status === 501) return { status: 501, type: 'not_implemented' };
+  if (status === 503) return { status: 503, type: 'service_unavailable' };
   if (status === 529) return { status: 529, type: 'overloaded_error' };
   return { status: 502, type: 'api_error' };
 }
@@ -477,11 +481,59 @@ function startServer(options = {}) {
   const rawApiKey = options.apiKey !== undefined ? options.apiKey : (process.env.API_KEY ?? '');
   const API_KEY = rawApiKey === '' ? 'trae-local-api' : rawApiKey;
   const AUTH_ENABLED = String(API_KEY).toLowerCase() !== 'none';
-  const EDITION = (options.edition || process.env.TRAE_EDITION || 'cn').toLowerCase();
-  const MANUAL_TOKEN = options.manualToken || process.env.TRAE_MANUAL_TOKEN || '';
 
-  let BASE_URL = options.baseUrl || process.env.BASE_URL || DEFAULT_BASE_URLS[EDITION] || DEFAULT_BASE_URLS.cn;
-  let effectiveEdition = EDITION;
+  // ---- Adapter wiring ------------------------------------------------------
+  // Trae is always registered. Other providers can be enabled once their
+  // credentials are extractable; they stay listed as "pending" so /v1/credits
+  // shows why they are not usable yet.
+  const registry = new AdapterRegistry();
+  const traeAdapter = createTraeAdapter({
+    edition: options.edition,
+    baseUrl: options.baseUrl,
+    manualToken: options.manualToken,
+  });
+  registry.register(traeAdapter);
+
+  // WPS 灵犀: real credits, no chat (see adapters/lingxi.js).
+  if (String(process.env.ENABLE_LINGXI || 'true').toLowerCase() !== 'false') {
+    registry.register(createLingxiAdapter());
+  }
+
+  // TeleAgent: 通过私有内核实例对话（见 adapters/teleagent.js）。
+  if (String(process.env.ENABLE_TELEAGENT || 'true').toLowerCase() !== 'false') {
+    registry.register(createTeleAgentAdapter());
+  }
+
+  // WorkBuddy: 通过桌面端 WBIPC 命名管道转发对话（见 adapters/workbuddy.js）。
+  if (String(process.env.ENABLE_WORKBUDDY || 'true').toLowerCase() !== 'false') {
+    registry.register(createWorkBuddyAdapter());
+  }
+
+  const pendingProviders = (process.env.PENDING_PROVIDERS || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  const PENDING_LABELS = {
+    lingxi: 'WPS 灵犀',
+    workbuddy: 'WorkBuddy',
+    teleagent: 'TeleAgent',
+  };
+  const PENDING_REASONS = {
+    lingxi: 'credentials are stored encrypted (auth-snapshot.json); adapter not implemented',
+    workbuddy: 'no local login data found; sign in to WorkBuddy first',
+    teleagent: 'no local login data found; sign in to TeleAgent first',
+  };
+
+  for (const id of pendingProviders) {
+    if (id === 'trae' || registry.all().some(a => a.id === id)) continue;
+    registry.register(
+      createPendingAdapter(id, PENDING_LABELS[id] || id, PENDING_REASONS[id] || 'adapter not implemented')
+    );
+  }
+
+  let BASE_URL = traeAdapter.baseUrl;
+  let effectiveEdition = traeAdapter.edition;
 
   function requireAuth(req, res, next) {
     if (!AUTH_ENABLED) return next();
@@ -516,13 +568,28 @@ function startServer(options = {}) {
       has_token: !!auth.getToken(),
       host: HOST,
       port: PORT,
+      adapters: registry.all().map(a => ({
+        id: a.id,
+        label: a.label,
+        ready: (() => { try { return a.ready(); } catch { return false; } })(),
+        pending: !!a.pending,
+      })),
     });
   });
 
   app.get('/v1/models', requireAuth, async (req, res) => {
     try {
-      const models = await traeClient.getModels(BASE_URL);
+      const models = await registry.listModels();
       res.json({ object: 'list', data: models });
+    } catch (err) {
+      return sendAnthropicError(res, 500, 'api_error', err.message);
+    }
+  });
+
+  app.get('/v1/credits', requireAuth, async (req, res) => {
+    try {
+      const credits = await registry.listCredits();
+      res.json(credits);
     } catch (err) {
       return sendAnthropicError(res, 500, 'api_error', err.message);
     }
@@ -540,9 +607,17 @@ function startServer(options = {}) {
     const converted = convertOpenAIMessages(messages, tools);
     console.log(`[server] Converted: ${messages.length} -> ${converted.length} messages`);
 
+    let route;
     try {
-      const { response: fetchResp, model: usedModel } = await traeClient.sendChatRequest(
-        converted, model, stream, BASE_URL, { maxTokens: max_tokens }
+      route = registry.resolve(model);
+    } catch (err) {
+      return sendAnthropicError(res, err.status || 400, 'invalid_request_error', err.message);
+    }
+    console.log(`[server] Routed to adapter=${route.adapter.id}, model=${route.model}`);
+
+    try {
+      const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
+        converted, route.model, stream, { maxTokens: max_tokens }
       );
 
       if (stream) {
@@ -559,7 +634,7 @@ function startServer(options = {}) {
     } catch (err) {
       console.error(`[server] Chat error: ${err.message}`);
       const mapped = mapUpstreamStatus(err.status || 502);
-      return sendAnthropicError(res, mapped.status, mapped.type, `Trae API error: ${err.message}`);
+      return sendAnthropicError(res, mapped.status, mapped.type, `${route.adapter.label} error: ${err.message}`);
     }
   });
 
@@ -601,9 +676,17 @@ function startServer(options = {}) {
 
     const inputTokens = estimateInputTokens(system, messages, tools);
 
+    let route;
     try {
-      const { response: fetchResp, model: usedModel } = await traeClient.sendChatRequest(
-        converted, model, stream, BASE_URL, { maxTokens: max_tokens }
+      route = registry.resolve(model);
+    } catch (err) {
+      return sendAnthropicError(res, err.status || 400, 'invalid_request_error', err.message);
+    }
+    console.log(`[server] Routed to adapter=${route.adapter.id}, model=${route.model}`);
+
+    try {
+      const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
+        converted, route.model, stream, { maxTokens: max_tokens }
       );
 
       if (stream) {
@@ -620,7 +703,7 @@ function startServer(options = {}) {
     } catch (err) {
       console.error(`[server] Anthropic error: ${err.message}`);
       const mapped = mapUpstreamStatus(err.status || 502);
-      return sendAnthropicError(res, mapped.status, mapped.type, `Trae API error: ${err.message}`);
+      return sendAnthropicError(res, mapped.status, mapped.type, `${route.adapter.label} error: ${err.message}`);
     }
   });
 
@@ -642,9 +725,17 @@ function startServer(options = {}) {
     }
     console.log(`[server] Converted: -> ${converted.length} messages`);
 
+    let route;
     try {
-      const { response: fetchResp, model: usedModel } = await traeClient.sendChatRequest(
-        converted, model, stream, BASE_URL, { maxTokens: max_output_tokens }
+      route = registry.resolve(model);
+    } catch (err) {
+      return res.status(err.status || 400).json({ error: { message: err.message, type: 'invalid_request_error' } });
+    }
+    console.log(`[server] Routed to adapter=${route.adapter.id}, model=${route.model}`);
+
+    try {
+      const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
+        converted, route.model, stream, { maxTokens: max_output_tokens }
       );
 
       if (stream) {
@@ -661,7 +752,7 @@ function startServer(options = {}) {
     } catch (err) {
       console.error(`[server] Responses error: ${err.message}`);
       const mapped = mapUpstreamStatus(err.status || 502);
-      return res.status(mapped.status).json({ error: { message: `Trae API error: ${err.message}`, type: mapped.type } });
+      return res.status(mapped.status).json({ error: { message: `${route.adapter.label} error: ${err.message}`, type: mapped.type } });
     }
   });
 
@@ -670,38 +761,46 @@ function startServer(options = {}) {
     res.status(404).json({ error: { message: `Not found: ${req.method} ${req.path}`, type: 'not_found' } });
   });
 
-  // Initialize auth (tolerate failure — caller decides whether to exit)
-  let authOk = false;
-  try {
-    auth.initAuth(EDITION, MANUAL_TOKEN);
-    authOk = true;
-  } catch (err) {
-    console.error(`[server] Auth initialization failed: ${err.message}`);
+  // Initialize adapters (tolerate per-adapter failure — caller decides on exit)
+  const authOk = traeAdapter.init();
+  effectiveEdition = traeAdapter.edition;
+  BASE_URL = traeAdapter.baseUrl;
+  if (!authOk) {
+    console.error('[server] Trae adapter has no usable credentials');
     console.error('[server] Ensure a Trae IDE is installed and logged in, or run: npm run setup');
   }
 
-  // auth.initAuth may auto-detect a different edition — sync BASE_URL accordingly
-  if (!options.baseUrl && !process.env.BASE_URL) {
-    effectiveEdition = (process.env.TRAE_EDITION || EDITION).toLowerCase();
-    BASE_URL = DEFAULT_BASE_URLS[effectiveEdition] || DEFAULT_BASE_URLS.cn;
+  for (const adapter of registry.all()) {
+    if (adapter.id === 'trae' || adapter.pending) continue;
+    try {
+      adapter.init();
+    } catch (err) {
+      console.warn(`[server] ${adapter.id} adapter init failed: ${err.message}`);
+    }
   }
 
   const server = app.listen(PORT, HOST, () => {
     if (!options.quiet) {
       console.log('');
-      console.log(`=== Trae Local API Server v${pkg.version} ===`);
+      console.log(`=== dsh-trae-api gateway v${pkg.version} ===`);
       console.log('');
     }
     console.log(`[server] Running on http://${HOST}:${PORT}`);
-    console.log(`[server] Edition: ${effectiveEdition.toUpperCase()}`);
-    console.log(`[server] Base URL: ${BASE_URL}`);
+    console.log(`[server] Trae edition: ${effectiveEdition.toUpperCase()}`);
+    console.log(`[server] Trae upstream: ${BASE_URL}`);
     console.log(`[server] API Key: ${AUTH_ENABLED ? '***' : '(auth disabled)'}`);
     console.log(`[server] Auth: ${authOk ? 'OK' : 'FAILED'}`);
+    console.log(`[server] Adapters: ${registry.all().map(a => {
+      let r = false;
+      try { r = a.ready(); } catch {}
+      return `${a.id}${a.pending ? '(pending)' : r ? '' : '(unavailable)'}`;
+    }).join(', ')}`);
     if (!options.quiet) {
       console.log('');
       console.log('Endpoints:');
       console.log(`  GET  http://localhost:${PORT}/v1/status`);
-      console.log(`  GET  http://localhost:${PORT}/v1/models`);
+      console.log(`  GET  http://localhost:${PORT}/v1/models     (provider/model)`);
+      console.log(`  GET  http://localhost:${PORT}/v1/credits`);
       console.log(`  POST http://localhost:${PORT}/v1/chat/completions  (OpenAI)`);
       console.log(`  POST http://localhost:${PORT}/v1/messages          (Anthropic)`);
       console.log('');
@@ -716,7 +815,16 @@ function startServer(options = {}) {
     }
   });
 
-  return { app, server, port: PORT, host: HOST, edition: effectiveEdition, baseUrl: BASE_URL, authOk };
+  return {
+    app,
+    server,
+    port: PORT,
+    host: HOST,
+    edition: effectiveEdition,
+    baseUrl: BASE_URL,
+    authOk,
+    registry,
+  };
 }
 
 module.exports = { startServer, DEFAULT_BASE_URLS };

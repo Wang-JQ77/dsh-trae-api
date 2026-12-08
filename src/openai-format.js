@@ -18,8 +18,29 @@ async function collectNonStreaming(fetchResponse, model) {
   let fullContent = '';
   let finishReason = 'stop';
   let reasoningContent = '';
+  let sawDone = false;
+  let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
 
   for (const { event, data } of events) {
+    // Surface upstream failures instead of returning an empty completion.
+    if (event === 'error') {
+      const parsed = safeJSON(data);
+      const msg = upstreamErrorText(parsed, data);
+      const err = new Error(`upstream error: ${msg}`);
+      err.status = 502;
+      throw err;
+    }
+    if (event === 'token_usage') {
+      const parsed = safeJSON(data);
+      if (parsed) {
+        usage = {
+          prompt_tokens: parsed.prompt_tokens || 0,
+          completion_tokens: parsed.completion_tokens || 0,
+          total_tokens: parsed.total_tokens || 0,
+        };
+      }
+      continue;
+    }
     if (event === 'output') {
       const parsed = safeJSON(data);
       if (parsed) {
@@ -34,11 +55,18 @@ async function collectNonStreaming(fetchResponse, model) {
         }
       }
     } else if (event === 'done') {
+      sawDone = true;
       const parsed = safeJSON(data);
       if (parsed && parsed.finish_reason) {
         finishReason = parsed.finish_reason;
       }
     }
+  }
+
+  if (!fullContent && !reasoningContent && !sawDone) {
+    const err = new Error('upstream returned no content');
+    err.status = 502;
+    throw err;
   }
 
   let content = '';
@@ -57,7 +85,7 @@ async function collectNonStreaming(fetchResponse, model) {
       message: { role: 'assistant', content },
       finish_reason: finishReason,
     }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage,
   };
 }
 
@@ -89,6 +117,16 @@ async function* streamGenerator(fetchResponse, model) {
 
       if (trimmed.startsWith('data:') && currentEvent) {
         const data = trimmed.substring(5).trim();
+
+        // Surface upstream failures mid-stream rather than ending silently.
+        if (currentEvent === 'error') {
+          const parsed = safeJSON(data);
+          const msg = upstreamErrorText(parsed, data);
+          yield `data: ${JSON.stringify({ error: { message: `upstream error: ${msg}`, type: 'api_error' } })}\n\n`;
+          yield 'data: [DONE]\n\n';
+          return;
+        }
+
         const chunks = processSSEEvent(currentEvent, data, model, {
           thinkStarted, thinkEnded,
         });
@@ -214,6 +252,18 @@ function parseSSE(text) {
 
 function safeJSON(str) {
   try { return JSON.parse(str); } catch { return null; }
+}
+
+/** Trae 的错误事件常用空 message + extra 说明原因（如 {"plan":5}），这里给出可读文本。 */
+function upstreamErrorText(parsed, data) {
+  if (!parsed) return data;
+  const msg = parsed.message || parsed.error || parsed.msg;
+  if (msg && String(msg).trim()) return typeof msg === 'string' ? msg : JSON.stringify(msg);
+  if (parsed.extra) {
+    const extra = typeof parsed.extra === 'string' ? parsed.extra : JSON.stringify(parsed.extra);
+    return `${parsed.code ? `code ${parsed.code}: ` : ''}${extra}`;
+  }
+  return data;
 }
 
 module.exports = { handleOpenAIResponse };

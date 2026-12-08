@@ -16,19 +16,30 @@ const ENV_PATH = path.join(__dirname, '..', '.env');
 let authData = null;
 let refreshMutex = false;
 
+function isExpired(iso) {
+  if (!iso) return false;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return false;
+  return Date.now() >= t;
+}
+
 function initAuth(edition, manualToken) {
   if (process.env.TRAE_TOKEN) {
-    console.log('[auth] Using TRAE_TOKEN from .env');
-    authData = {
-      token: process.env.TRAE_TOKEN,
-      refreshToken: process.env.TRAE_REFRESH_TOKEN || null,
-      userId: process.env.TRAE_USER_ID || '',
-      expiredAt: process.env.TRAE_TOKEN_EXPIRES || null,
-      refreshExpiredAt: process.env.TRAE_REFRESH_EXPIRES || null,
-      host: process.env.TRAE_API_HOST || '',
-    };
-    _logAuth();
-    return;
+    if (isExpired(process.env.TRAE_TOKEN_EXPIRES)) {
+      console.log(`[auth] TRAE_TOKEN from .env expired at ${process.env.TRAE_TOKEN_EXPIRES}; re-decrypting from Trae storage`);
+    } else {
+      console.log('[auth] Using TRAE_TOKEN from .env');
+      authData = {
+        token: process.env.TRAE_TOKEN,
+        refreshToken: process.env.TRAE_REFRESH_TOKEN || null,
+        userId: process.env.TRAE_USER_ID || '',
+        expiredAt: process.env.TRAE_TOKEN_EXPIRES || null,
+        refreshExpiredAt: process.env.TRAE_REFRESH_EXPIRES || null,
+        host: process.env.TRAE_API_HOST || '',
+      };
+      _logAuth();
+      return;
+    }
   }
 
   if (manualToken) {
@@ -45,39 +56,53 @@ function initAuth(edition, manualToken) {
     'solo-sg': getTraeSoloSGDataDir,
   };
 
-  try {
-    if (EDITION_DIRS[edition]) {
-      authData = decryptAuthData(EDITION_DIRS[edition]());
-      console.log(`[auth] Using ${edition.toUpperCase()} edition auth data (decrypted from storage.json)`);
-    } else {
-      authData = decryptAuthData(getTraeSGDataDir());
-      console.log('[auth] Using SG edition auth data');
-      edition = 'sg';
-    }
-    _logAuth();
-    process.env.TRAE_EDITION = edition;
-    _saveEnv(edition);
-  } catch (err) {
-    // Specified edition failed — auto-detect across all editions
-    console.log(`[auth] ${edition} edition failed: ${err.message}`);
-    console.log('[auth] Auto-detecting installed Trae edition...');
-    for (const [name, dirFn] of Object.entries(EDITION_DIRS)) {
-      try {
-        authData = decryptAuthData(dirFn());
-        edition = name;
-        console.log(`[auth] Using ${name.toUpperCase()} edition auth data (auto-detected)`);
-        break;
-      } catch {}
-    }
-    if (!authData) {
-      console.error('[auth] Failed to load auth data from any Trae edition');
-      console.error('[auth] Ensure a Trae IDE is installed and logged in, or run: npm run setup');
-      throw err;
-    }
-    _logAuth();
-    process.env.TRAE_EDITION = edition;
-    _saveEnv(edition);
+  // Requested edition first, then the rest. A decrypted record whose token has
+  // already expired is kept only as a last resort, because refreshing it still
+  // needs that record's refresh token.
+  const order = [];
+  if (EDITION_DIRS[edition]) order.push([edition, EDITION_DIRS[edition]]);
+  for (const [name, dirFn] of Object.entries(EDITION_DIRS)) {
+    if (name !== edition) order.push([name, dirFn]);
   }
+
+  let expiredFallback = null;
+  let expiredFallbackEdition = null;
+
+  for (const [name, dirFn] of order) {
+    try {
+      const data = decryptAuthData(dirFn());
+      if (isExpired(data.expiredAt)) {
+        console.log(`[auth] ${name.toUpperCase()} edition token expired at ${data.expiredAt}`);
+        if (!expiredFallback) {
+          expiredFallback = data;
+          expiredFallbackEdition = name;
+        }
+        continue;
+      }
+      authData = data;
+      edition = name;
+      console.log(`[auth] Using ${name.toUpperCase()} edition auth data (decrypted from storage.json)`);
+      break;
+    } catch (err) {
+      console.log(`[auth] ${name.toUpperCase()} edition unavailable: ${err.message}`);
+    }
+  }
+
+  if (!authData && expiredFallback) {
+    authData = expiredFallback;
+    edition = expiredFallbackEdition;
+    console.log(`[auth] Using ${edition.toUpperCase()} edition auth data (expired, will attempt refresh)`);
+  }
+
+  if (!authData) {
+    console.error('[auth] Failed to load auth data from any Trae edition');
+    console.error('[auth] Ensure a Trae IDE is installed and logged in, or run: npm run setup');
+    throw new Error('No usable Trae credentials found');
+  }
+
+  _logAuth();
+  process.env.TRAE_EDITION = edition;
+  _saveEnv(edition);
 }
 
 function _logAuth() {
