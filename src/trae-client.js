@@ -206,6 +206,10 @@ async function fetchFusionCatalog(baseUrl) {
         multimodal: !!display.multimodal,
         context_length: detail.prompt_max_tokens || (cfg.context_window_tokens && (cfg.context_window_tokens.dev || cfg.context_window_tokens.max)) || null,
         is_default: !!cfg.is_default,
+        efforts: Array.isArray(cfg.reasoning_effort_config && cfg.reasoning_effort_config.options)
+          ? cfg.reasoning_effort_config.options
+          : [],
+        default_effort: (cfg.reasoning_effort_config && cfg.reasoning_effort_config.default_level) || null,
         function: group.function,
         config_name: name,
         model_name: detail.model_name,
@@ -249,6 +253,9 @@ async function sendFusionChatRequest(messages, model, stream, baseUrl, options) 
     body.max_tokens = asked > 0 ? Math.min(Math.floor(asked), model.max_tokens) : model.max_tokens;
   } else if (asked > 0) {
     body.max_tokens = Math.floor(asked);
+  }
+  if (options && options.reasoningEffort) {
+    body.reasoning_effort = options.reasoningEffort;
   }
 
   const resp = await fetch(`${baseUrl}/api/agent/v3/llm_utils_chat`, {

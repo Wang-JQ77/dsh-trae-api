@@ -115,6 +115,33 @@ function toolsToSystemPrompt(tools) {
   return lines.join('\n');
 }
 
+/**
+ * 从 OpenAI / Anthropic / Responses 请求中提取思考等级。
+ * 支持 reasoning_effort、reasoning.effort、Anthropic thinking.budget_tokens。
+ */
+function extractReasoningEffort(body) {
+  if (!body || typeof body !== 'object') return null;
+
+  const direct = body.reasoning_effort ?? body.reasoningEffort;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim().toLowerCase();
+
+  const reasoning = body.reasoning;
+  if (typeof reasoning === 'string' && reasoning.trim()) return reasoning.trim().toLowerCase();
+  if (reasoning && typeof reasoning === 'object' && typeof reasoning.effort === 'string') {
+    return reasoning.effort.trim().toLowerCase();
+  }
+
+  const thinking = body.thinking;
+  if (thinking && typeof thinking === 'object' && thinking.type === 'enabled') {
+    const budget = Number(thinking.budget_tokens) || 0;
+    if (budget > 0 && budget <= 2048) return 'low';
+    if (budget <= 8192) return 'medium';
+    if (budget <= 16384) return 'high';
+    return 'max';
+  }
+  return null;
+}
+
 function convertAnthropicMessages(messages, systemPrompt, tools) {
   const systemParts = [];
 
@@ -654,7 +681,8 @@ function startServer(options = {}) {
 
     try {
       const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
-        converted, route.model, stream, { maxTokens: max_tokens }
+        converted, route.model, stream,
+        { maxTokens: max_tokens, reasoningEffort: extractReasoningEffort(req.body) }
       );
 
       if (stream) {
@@ -725,7 +753,8 @@ function startServer(options = {}) {
 
     try {
       const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
-        converted, route.model, stream, { maxTokens: max_tokens }
+        converted, route.model, stream,
+        { maxTokens: max_tokens, reasoningEffort: extractReasoningEffort(req.body) }
       );
 
       if (stream) {
@@ -774,7 +803,8 @@ function startServer(options = {}) {
 
     try {
       const { response: fetchResp, model: usedModel } = await route.adapter.sendChat(
-        converted, route.model, stream, { maxTokens: max_output_tokens }
+        converted, route.model, stream,
+        { maxTokens: max_output_tokens, reasoningEffort: extractReasoningEffort(req.body) }
       );
 
       if (stream) {

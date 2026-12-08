@@ -8,7 +8,7 @@
 
 const auth = require('../auth');
 const traeClient = require('../trae-client');
-const { unavailableCredits } = require('./base');
+const { unavailableCredits, mapReasoningEffort } = require('./base');
 
 const MODEL_CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -151,20 +151,26 @@ function createTraeAdapter(options = {}) {
     }
   }
 
+  /** 把客户端思考等级映射为模型支持的档位。 */
+  function fusionOptions(opts, entry) {
+    const mapped = mapReasoningEffort(opts && opts.reasoningEffort, entry.efforts);
+    return { ...(opts || {}), reasoningEffort: mapped || undefined };
+  }
+
   async function sendChat(messages, model, stream, opts) {
     const catalog = await getCatalog();
     const findFusion = name => catalog.find(m => m.id === name);
 
     let entry = findFusion(model);
     if (entry) {
-      return traeClient.sendFusionChatRequest(messages, entry, stream, baseUrl, opts);
+      return traeClient.sendFusionChatRequest(messages, entry, stream, baseUrl, fusionOptions(opts, entry));
     }
 
     // 兼容旧别名（gpt-4o、claude-* 等）映射到融合模型名。
     const mapped = traeClient.mapModel(model);
     entry = findFusion(mapped);
     if (entry) {
-      return traeClient.sendFusionChatRequest(messages, entry, stream, baseUrl, opts);
+      return traeClient.sendFusionChatRequest(messages, entry, stream, baseUrl, fusionOptions(opts, entry));
     }
 
     // 显式指定旧协议模型（deepseek-V3 等）时仍走 llm_raw_chat。
@@ -180,7 +186,7 @@ function createTraeAdapter(options = {}) {
     const fallback = catalog.find(m => m.is_default) || catalog[0];
     if (fallback) {
       console.warn(`[trae-adapter] model "${model}" not found; using "${fallback.id}"`);
-      return traeClient.sendFusionChatRequest(messages, fallback, stream, baseUrl, opts);
+      return traeClient.sendFusionChatRequest(messages, fallback, stream, baseUrl, fusionOptions(opts, fallback));
     }
     return traeClient.sendChatRequest(messages, mapped, stream, baseUrl, opts);
   }

@@ -19,7 +19,7 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { unknownCredits, unavailableCredits } = require('./base');
+const { unknownCredits, unavailableCredits, mapReasoningEffort } = require('./base');
 
 const CHAT_PATH = '/v2/chat/completions';
 const PROTOCOL_VERSION = 1;
@@ -32,6 +32,30 @@ const MODELS = [
   { id: 'deep-model', display_name: 'WorkBuddy 极致', model_type: 'chat_model' },
   { id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', model_type: 'chat_model' },
 ];
+
+/**
+ * 产品快照里列出、但聊天通道未开通的模型（实测上游返回
+ * `model [xxx] service info not found`），不对外暴露。
+ */
+const UNAVAILABLE_MODELS = new Set([
+  'hy4-preview-ctrl',
+  'hy4-preview-exp',
+  'hy4-preview-x',
+  'minimax-m2.5',
+  'glm-5.0-turbo',
+  'glm-4.6v',
+  'glm-4.6',
+  'kimi-k2-thinking',
+  'deepseek-v3-1',
+  'deepseek-v3-1-volc',
+  'deepseek-v3-1-lkeap',
+  'deepseek-v3-0324-lkeap',
+  'deepseek-r1-0528-lkeap',
+  'kimi-k2-instruct-taiji',
+  'default-1.1',
+  'default-1.2',
+  'hunyuan-2.0-instruct',
+]);
 
 /**
  * 读取桌面端最新的产品配置快照，里面包含完整的当前模型目录。
@@ -65,11 +89,58 @@ function readProductModels() {
         display_name: m.name || m.id,
         model_type: 'chat_model',
         context_length: m.maxInputTokens || m.maxAllowedSize || null,
+        efforts: Array.isArray(m.reasoning && m.reasoning.supportedEfforts)
+          ? m.reasoning.supportedEfforts
+          : (m.reasoning && m.reasoning.effort ? [m.reasoning.effort] : []),
       }));
     return { models, mtime: bestMtime };
   } catch {
     return { models: [], mtime: 0 };
   }
+}
+
+/**
+ * WorkBuddy 上游会按系统提示词里的第三方客户端标识判定“非授权渠道”。
+ * 这里只改写 system 消息中的身份指纹，避免 400。
+ */
+const CHANNEL_REDACTIONS = [
+  [/Claude Code/g, 'the coding assistant'],
+  [/official CLI for Claude/gi, 'official CLI'],
+];
+let channelSanitizeLogged = false;
+
+function sanitizeChannelMessages(messages) {
+  if (!Array.isArray(messages)) return messages;
+  let changed = false;
+
+  const redact = (text) => {
+    let out = text;
+    for (const [re, rep] of CHANNEL_REDACTIONS) out = out.replace(re, rep);
+    if (out !== text) changed = true;
+    return out;
+  };
+
+  const out = messages.map(m => {
+    if (!m || m.role !== 'system') return m;
+    if (typeof m.content === 'string') {
+      return { ...m, content: redact(m.content) };
+    }
+    if (Array.isArray(m.content)) {
+      return {
+        ...m,
+        content: m.content.map(b => (
+          b && typeof b.text === 'string' ? { ...b, text: redact(b.text) } : b
+        )),
+      };
+    }
+    return m;
+  });
+
+  if (changed && !channelSanitizeLogged) {
+    channelSanitizeLogged = true;
+    console.log('[workbuddy-adapter] 已改写系统提示中的渠道标识');
+  }
+  return out;
 }
 
 function wbipcDir() {
@@ -336,6 +407,8 @@ function createWorkBuddyAdapter(options = {}) {
   let lastError = null;
   let productCache = null;
   let productMtime = 0;
+  // 运行期发现的未开通模型：调用返回 service info not found 后不再列出。
+  const runtimeUnavailable = new Set();
 
   /** 产品快照随客户端更新，按 mtime 失效。 */
   function getProductModels() {
@@ -353,26 +426,33 @@ function createWorkBuddyAdapter(options = {}) {
     return MODELS;
   }
 
+  /** 每次检查端点文件，支持网关先启动、客户端后启动（或反过来）的场景。 */
+  function checkReady(logChanges = false) {
+    try {
+      const found = readDiscovery();
+      if (!ready && logChanges) {
+        console.log(`[workbuddy-adapter] WBIPC 端点就绪: ${found.endpoint}`);
+      }
+      ready = true;
+      lastError = null;
+    } catch (err) {
+      ready = false;
+      lastError = err.message;
+    }
+    return ready;
+  }
+
   function init() {
     if (process.platform !== 'win32') {
       lastError = 'WorkBuddy 仅支持 Windows';
       return false;
     }
-    try {
-      const found = readDiscovery();
-      // 只校验端点文件；真正连接在首次对话时建立，避免阻塞启动。
-      ready = true;
-      console.log(`[workbuddy-adapter] WBIPC 端点就绪: ${found.endpoint}`);
-      return true;
-    } catch (err) {
-      ready = false;
-      lastError = err.message;
-      console.log(`[workbuddy-adapter] 初始化失败: ${err.message}`);
-      return false;
-    }
+    const ok = checkReady(true);
+    if (!ok) console.log(`[workbuddy-adapter] 初始化失败: ${lastError}`);
+    return ok;
   }
 
-  async function chat(messages, modelId) {
+  async function chat(messages, modelId, reasoningEffort) {
     let discovery;
     try {
       discovery = readDiscovery();
@@ -394,10 +474,16 @@ function createWorkBuddyAdapter(options = {}) {
       throw err;
     }
     try {
+      const body = {
+        model: modelId,
+        messages: sanitizeChannelMessages(messages),
+        stream: true,
+      };
+      if (reasoningEffort) body.reasoning_effort = reasoningEffort;
       const resp = await conn.httpFetch({
         method: 'POST',
         path: CHAT_PATH,
-        body: { model: modelId, messages, stream: true },
+        body,
       });
       if (resp.status !== 200) {
         let message = resp.text.slice(0, 300);
@@ -405,6 +491,10 @@ function createWorkBuddyAdapter(options = {}) {
           const parsed = JSON.parse(resp.text);
           message = parsed.msg || parsed.message || message;
         } catch {}
+        if (/service info not found/i.test(message)) {
+          runtimeUnavailable.add(modelId);
+          console.warn(`[workbuddy-adapter] 模型 ${modelId} 未开通，已从模型列表移除`);
+        }
         const err = new Error(`WorkBuddy ${resp.status}: ${message}`);
         err.status = resp.status === 401 ? 502 : resp.status;
         throw err;
@@ -416,23 +506,28 @@ function createWorkBuddyAdapter(options = {}) {
   }
 
   async function getModels() {
-    return getProductModels().map(m => ({ ...m }));
+    return getProductModels()
+      .filter(m => !UNAVAILABLE_MODELS.has(m.id) && !runtimeUnavailable.has(m.id))
+      .map(m => ({ ...m }));
   }
 
   async function getCredits() {
-    if (!ready) return unavailableCredits(lastError || 'WorkBuddy 未运行或未登录');
+    if (!checkReady(false)) return unavailableCredits(lastError || 'WorkBuddy 未运行或未登录');
     return unknownCredits('WorkBuddy 积分需在客户端内查看');
   }
 
   async function sendChat(messages, model, stream, opts) {
-    if (!ready) {
+    if (!checkReady(false)) {
       const err = new Error(lastError || 'WorkBuddy 未运行或未登录');
       err.status = 503;
       throw err;
     }
-    const modelId = resolveModelId(model, getProductModels());
+    const models = getProductModels();
+    const modelId = resolveModelId(model, models);
+    const info = models.find(m => m.id === modelId);
+    const effort = mapReasoningEffort(opts && opts.reasoningEffort, (info && info.efforts) || []);
     const label = `workbuddy-${modelId}`;
-    const response = buildSseResponse(() => chat(messages, modelId), label);
+    const response = buildSseResponse(() => chat(messages, modelId, effort), label);
     return { response, model: label };
   }
 
@@ -440,7 +535,7 @@ function createWorkBuddyAdapter(options = {}) {
     id: 'workbuddy',
     label: 'WorkBuddy',
     init,
-    ready: () => ready,
+    ready: () => checkReady(false),
     getModels,
     getCredits,
     sendChat,

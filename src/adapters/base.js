@@ -47,6 +47,54 @@ function unknownCredits(reason) {
   };
 }
 
+/**
+ * 把客户端传入的思考等级（minimal/low/light/medium/high/max/extra_high）
+ * 映射到上游模型实际支持的档位；无声明时原样透传。
+ */
+const EFFORT_CANON = {
+  minimal: 'low',
+  low: 'low',
+  light: 'low',
+  medium: 'medium',
+  high: 'high',
+  max: 'max',
+  extra_high: 'max',
+};
+const EFFORT_ORDER = ['low', 'medium', 'high', 'max'];
+
+function mapReasoningEffort(level, supported) {
+  if (!level) return null;
+  const key = String(level).toLowerCase();
+  const want = EFFORT_CANON[key];
+  if (!want) return key;
+
+  const opts = (Array.isArray(supported) ? supported : []).map(raw => ({
+    raw,
+    canon: EFFORT_CANON[String(raw).toLowerCase()] || String(raw).toLowerCase(),
+  }));
+  if (opts.length === 0) return key;
+
+  const exact = opts.find(o => o.canon === want);
+  if (exact) return exact.raw;
+
+  const wi = EFFORT_ORDER.indexOf(want);
+  let best = opts[0];
+  let bestDist = Infinity;
+  let bestIdx = -1;
+  for (const o of opts) {
+    const oi = EFFORT_ORDER.indexOf(o.canon);
+    if (oi < 0) continue;
+    const dist = Math.abs(oi - wi);
+    // 距离相同时优先更高档位（medium -> high 而不是 light）
+    if (dist < bestDist || (dist === bestDist && oi > bestIdx)) {
+      best = o;
+      bestDist = dist;
+      bestIdx = oi;
+    }
+  }
+  return best.raw;
+}
+
 /** Build a placeholder adapter for a provider that is known but not yet wired up. */
 function createPendingAdapter(id, label, reason) {
   return {
@@ -67,4 +115,4 @@ function createPendingAdapter(id, label, reason) {
   };
 }
 
-module.exports = { unavailableCredits, unknownCredits, createPendingAdapter };
+module.exports = { unavailableCredits, unknownCredits, createPendingAdapter, mapReasoningEffort };

@@ -22,6 +22,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { unavailableCredits, unknownCredits } = require('./base');
 const { LingxiRuntime, messagesToPrompt, buildSseResponse, resolveModel } = require('./lingxi-rpc');
+const { mapReasoningEffort } = require('./base');
 
 const API_BASE = 'https://lingxi.wps.cn';
 const COOKIE_HOST = '.wps.cn';
@@ -211,6 +212,8 @@ function createLingxiAdapter(options = {}) {
   let runtimeExe = null;
   let modelCache = null;
   let modelCacheAt = 0;
+  // model_name -> 支持的思考等级（model/list 的 reasoning_efforts）
+  const effortCache = new Map();
 
   function init() {
     try {
@@ -288,8 +291,11 @@ function createLingxiAdapter(options = {}) {
       const rt = getRuntime();
       await rt.start();
       const res = await rt.request('model/list', {}, 15000);
-      const list = (res?.models || [])
-        .filter(m => m && m.model_name)
+      const raw = (res?.models || []).filter(m => m && m.model_name);
+      for (const m of raw) {
+        effortCache.set(m.model_name, Array.isArray(m.reasoning_efforts) ? m.reasoning_efforts : []);
+      }
+      const list = raw
         .map(m => ({
           id: m.model_name,
           display_name: m.name || m.model_name,
@@ -321,7 +327,11 @@ function createLingxiAdapter(options = {}) {
     }
     const resolved = resolveModel(model);
     const label = `lingxi-${resolved.model_name}`;
-    const response = buildSseResponse(() => rt.runExclusive(prompt, model), label);
+    const effort = mapReasoningEffort(
+      opts && opts.reasoningEffort,
+      effortCache.get(resolved.model_name) || []
+    );
+    const response = buildSseResponse(() => rt.runExclusive(prompt, model, effort), label);
     return { response, model: label };
   }
 

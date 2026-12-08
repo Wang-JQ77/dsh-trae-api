@@ -204,9 +204,10 @@ class LingxiRuntime {
    * Run one prompt and yield incremental events.
    * Yields { type:'text', text } | { type:'reasoning', text } | { type:'end', usage }.
    */
-  async *run(prompt, modelId) {
+  async *run(prompt, modelId, reasoningEffort) {
     const sessionId = await this.ensureSession();
-    const model = resolveModel(modelId);
+    const model = { ...resolveModel(modelId) };
+    if (reasoningEffort) model.reasoning_effort = reasoningEffort;
 
     const events = [];
     let wake = null;
@@ -277,17 +278,17 @@ class LingxiRuntime {
   }
 
   /** Serialise runs so a single app-server process handles one at a time. */
-  runExclusive(prompt, modelId) {
-    const run = this.queue.then(() => this._collect(prompt, modelId));
+  runExclusive(prompt, modelId, reasoningEffort) {
+    const run = this.queue.then(() => this._collect(prompt, modelId, reasoningEffort));
     this.queue = run.catch(() => {});
     return run;
   }
 
-  async _collect(prompt, modelId) {
+  async _collect(prompt, modelId, reasoningEffort) {
     let text = '';
     let reasoning = '';
     let usage = {};
-    for await (const ev of this.run(prompt, modelId)) {
+    for await (const ev of this.run(prompt, modelId, reasoningEffort)) {
       if (ev.type === 'text') text += ev.text;
       else if (ev.type === 'reasoning') reasoning += ev.text;
       else if (ev.type === 'end') usage = ev.usage || {};

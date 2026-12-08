@@ -29,10 +29,36 @@
 |----------|------|----------|----------|
 | Trae CN / SOLO | `trae` | `storage.json` 自动解密 | 实时 `batch_get_detail_param`（当前 37 个，含新模型） |
 | WPS 灵犀 | `lingxi` | 本机 `wps_sid` cookie | app-server `model/list`（16 个） |
-| WorkBuddy | `workbuddy` | WBIPC 命名管道（桌面端登录态） | 产品配置快照（47 个） |
+| WorkBuddy | `workbuddy` | WBIPC 命名管道（桌面端登录态） | 产品配置快照（30 个可用） |
 | TeleAgent | `teleagent` | 本地 `token.json` | `model-catalog.json`（6 个） |
 
 > 各上游客户端需保持运行并已登录；`/v1/models` 会聚合所有已就绪上游的实时模型列表。
+
+## 思考等级
+
+调用时可以指定思考强度，网关会按各上游模型实际支持的档位自动映射（例如 `low→light`、`max→extra_high`）：
+
+**OpenAI 兼容接口**
+
+```json
+{
+  "model": "trae/deepseek-v4.1-flash",
+  "reasoning_effort": "max",
+  "messages": [{"role": "user", "content": "..."}]
+}
+```
+
+**Anthropic 兼容接口**
+
+```json
+{
+  "model": "trae/deepseek-v4.1-flash",
+  "thinking": {"type": "enabled", "budget_tokens": 8192},
+  "messages": [{"role": "user", "content": "..."}]
+}
+```
+
+支持 `low` / `medium` / `high` / `max`（也接受 `light`、`extra_high`）；未指定时使用上游模型默认档位。
 
 ## 功能
 
@@ -43,6 +69,7 @@
 - 支持 OpenAI Responses API (`/v1/responses`)
 - Token 过期自动刷新，自动保存到 `.env`
 - 支持流式输出 (SSE)
+- 支持思考等级：OpenAI `reasoning_effort`、Anthropic `thinking`、Responses `reasoning.effort`
 - 支持工具调用：Anthropic `tool_use` 与 OpenAI `tool_calls`（流式/非流式）
 - 完整支持 Claude Code 工具调用
 - 3 级 API 端点回退机制
@@ -133,6 +160,7 @@ response = client.chat.completions.create(
 - 默认启用 API Key 鉴权（默认值 `trae-local-api`，建议修改）
 - 请勿将 `.env` 文件提交到版本控制（已在 `.gitignore` 中忽略）
 - 灵犀、WorkBuddy、TeleAgent 需要对应客户端保持运行并已登录；客户端退出后对应模型会返回 503
+- WorkBuddy 会拒绝带有第三方客户端身份标识的系统提示词；网关会自动改写 system 消息中的相关标识后再转发
 - 部分 Trae 模型（如 glm-5.4、qwen4-max）需要更高套餐，调用时上游会返回 `code 1005: {"plan":5}`
 - 工具调用依赖模型按 `<tool_call>...</tool_call>` 格式输出；网关会把该格式转换为 OpenAI `tool_calls` 或 Anthropic `tool_use`，模型偶尔格式不规范时会尽量兼容，但不保证所有模型都稳定遵循
 
